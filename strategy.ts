@@ -81,6 +81,7 @@ interface FlowSample {
 
 interface MintTrack {
   createSlot: number;
+  lastTradeSlot: number;
   recVq: bigint;
   recVt: bigint;
   recRq: bigint;
@@ -118,6 +119,9 @@ const SELL_HOLD_FOR_GRAD_TOKENS = 35_000_000_000_000n;
 const SELL_HOLD_FOR_GRAD_RQ_SOL = 78.5;
 const ACTIVE_HOLDER_TOKEN_THRESHOLD = 1e5;
 const FLOW_RETENTION_SLOTS = 20;
+const STALE_PRUNE_INTERVAL_SLOTS = 2_000;
+const STALE_MINT_IDLE_SLOTS = 6_000;
+const STALE_MINT_MAX_RQ_LAMPORTS = 10_000_000_000n;
 
 function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
@@ -198,6 +202,7 @@ export function createStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
   let maxOpenPositions = 5;
   let maxOrdersPerBatch = 16;
   let peakEquity = 10_000_000_000n;
+  let lastPruneSlot = 0;
 
   const mints = new Map<Pubkey, MintTrack>();
   const posMeta = new Map<Pubkey, PositionMeta>();
@@ -279,6 +284,7 @@ export function createStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         if (ev.event === 'CreateEvent') {
           mints.set(ev.mint, {
             createSlot: ev.slot,
+            lastTradeSlot: ev.slot,
             recVq: BigInt(ev.virtual_quote_reserves),
             recVt: BigInt(ev.virtual_token_reserves),
             recRq: 0n,
@@ -298,6 +304,7 @@ export function createStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         } else if (ev.event === 'TradeEvent') {
           const m = mints.get(ev.mint);
           if (!m) continue;
+          m.lastTradeSlot = ev.slot;
           m.recVq = BigInt(ev.virtual_quote_reserves);
           m.recVt = BigInt(ev.virtual_token_reserves);
           m.recRq = BigInt(ev.real_quote_reserves);
@@ -345,6 +352,26 @@ export function createStrategy(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             m.flowHead = 0;
           }
           posMeta.delete(ev.mint);
+        }
+      }
+
+      // Periodically prune holder ledgers of long-dormant low-reserve curves to keep memory bounded.
+      if (slot - lastPruneSlot >= STALE_PRUNE_INTERVAL_SLOTS) {
+        lastPruneSlot = slot;
+        for (const [mint, m] of mints) {
+          if (
+            !m.complete &&
+            m.holders.size > 0 &&
+            slot - m.lastTradeSlot >= STALE_MINT_IDLE_SLOTS &&
+            m.recRq < STALE_MINT_MAX_RQ_LAMPORTS &&
+            !state.positions.has(mint)
+          ) {
+            m.holders.clear();
+            m.activeHolders = 0;
+            m.sumHolderCostSol = 0;
+            m.flow.length = 0;
+            m.flowHead = 0;
+          }
         }
       }
 
